@@ -1,0 +1,343 @@
+#!/usr/bin/env python3
+"""
+Library Checkout Automation System
+Author: Process Improvement Team
+Date: 2024-01-15
+Purpose: Automate library checkout process to reduce turnaround time by 20%
+"""
+
+import sqlite3
+import logging
+from datetime import datetime, timedelta
+from typing import Dict, List, Optional
+from dataclasses import dataclass
+from enum import Enum
+import sys
+
+# ---------------------------------------------------------------------
+# Logging Configuration
+# ---------------------------------------------------------------------
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(levelname)s - %(message)s",
+    handlers=[
+        logging.FileHandler("library_automation.log"),
+        logging.StreamHandler(sys.stdout),
+    ],
+)
+logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------
+# Enums
+# ---------------------------------------------------------------------
+class TransactionType(Enum):
+    CHECKOUT = "checkout"
+    CHECKIN = "checkin"
+    RENEWAL = "renewal"
+
+
+class MembershipType(Enum):
+    REGULAR = "regular"
+    STUDENT = "student"
+    SENIOR = "senior"
+    CORPORATE = "corporate"
+
+
+# ---------------------------------------------------------------------
+# Data Classes
+# ---------------------------------------------------------------------
+@dataclass
+class Book:
+    book_id: int
+    isbn: str
+    title: str
+    author: str
+    status: str
+    due_back_date: Optional[datetime] = None
+
+
+@dataclass
+class Patron:
+    patron_id: int
+    library_card_number: str
+    first_name: str
+    last_name: str
+    email: str
+    membership_status: str
+    books_checked_out: int
+    max_books_allowed: int
+    total_fines: float = 0.0
+
+
+# ---------------------------------------------------------------------
+# Main Automation Class
+# ---------------------------------------------------------------------
+class LibraryAutomation:
+    def __init__(self, db_path: str = "library.db"):
+        self.db_path = db_path
+        self.connection = sqlite3.connect(self.db_path)
+        self.connection.row_factory = sqlite3.Row
+
+        self.checkout_period_days = {
+            MembershipType.REGULAR.value: 14,
+            MembershipType.STUDENT.value: 21,
+            MembershipType.SENIOR.value: 28,
+            MembershipType.CORPORATE.value: 14,
+        }
+
+        self.daily_fine_rate = 0.25
+        logger.info("Library Automation System initialized")
+
+    # -----------------------------------------------------------------
+    # Patron Validation
+    # -----------------------------------------------------------------
+    def validate_patron(self, patron_id: int) -> Dict:
+        cursor = self.connection.cursor()
+        cursor.execute(
+            """
+            SELECT *
+            FROM patrons
+            WHERE patron_id = ?
+            """,
+            (patron_id,),
+        )
+        patron = cursor.fetchone()
+
+        if not patron:
+            return {"valid": False, "can_borrow": False, "error": "Patron not found"}
+
+        if patron["membership_status"] != "active":
+            return {
+                "valid": False,
+                "can_borrow": False,
+                "error": "Inactive membership",
+            }
+
+        if patron["books_checked_out"] >= patron["max_books_allowed"]:
+            return {
+                "valid": False,
+                "can_borrow": False,
+                "error": "Borrowing limit reached",
+            }
+
+        if patron["total_fines"] > 5.00:
+            return {
+                "valid": False,
+                "can_borrow": False,
+                "error": "Outstanding fines exceed limit",
+            }
+
+        return {
+            "valid": True,
+            "can_borrow": True,
+            "membership_type": patron["membership_type"],
+            "patron_name": f"{patron['first_name']} {patron['last_name']}",
+        }
+
+    # -----------------------------------------------------------------
+    # Book Validation
+    # -----------------------------------------------------------------
+    def validate_book(self, book_id: int) -> Dict:
+        cursor = self.connection.cursor()
+        cursor.execute(
+            """
+            SELECT *
+            FROM books
+            WHERE book_id = ?
+            """,
+            (book_id,),
+        )
+        book = cursor.fetchone()
+
+        if not book:
+            return {"valid": False, "available": False, "error": "Book not found"}
+
+        if book["status"] != "available":
+            return {
+                "valid": True,
+                "available": False,
+                "title": book["title"],
+                "status": book["status"],
+            }
+
+        return {
+            "valid": True,
+            "available": True,
+            "title": book["title"],
+            "author": book["author"],
+        }
+
+    # -----------------------------------------------------------------
+    # Checkout Processing
+    # -----------------------------------------------------------------
+    def process_checkout(
+        self, patron_id: int, book_ids: List[int], staff_id: Optional[int] = None
+    ) -> Dict:
+        start_time = datetime.now()
+
+        patron_validation = self.validate_patron(patron_id)
+        if not patron_validation["can_borrow"]:
+            return {"success": False, "error": patron_validation["error"]}
+
+        membership_type = patron_validation["membership_type"]
+        due_date = datetime.now().date() + timedelta(
+            days=self.checkout_period_days.get(membership_type, 14)
+        )
+
+        cursor = self.connection.cursor()
+        successful = []
+        failed = []
+
+        try:
+            for book_id in book_ids:
+                book_validation = self.validate_book(book_id)
+                if not book_validation["available"]:
+                    failed.append(
+                        {"book_id": book_id, "reason": "Book not available"}
+                    )
+                    continue
+
+                cursor.execute(
+                    """
+                    INSERT INTO transactions
+                    (transaction_type, book_id, patron_id, staff_id, checkout_date, due_date, status)
+                    VALUES (?, ?, ?, ?, ?, ?, 'active')
+                    """,
+                    (
+                        TransactionType.CHECKOUT.value,
+                        book_id,
+                        patron_id,
+                        staff_id,
+                        datetime.now().isoformat(),
+                        due_date.isoformat(),
+                    ),
+                )
+
+                cursor.execute(
+                    """
+                    UPDATE books
+                    SET status = 'checked_out', due_back_date = ?
+                    WHERE book_id = ?
+                    """,
+                    (due_date.isoformat(), book_id),
+                )
+
+                cursor.execute(
+                    """
+                    UPDATE patrons
+                    SET books_checked_out = books_checked_out + 1
+                    WHERE patron_id = ?
+                    """,
+                    (patron_id,),
+                )
+
+                successful.append(book_validation["title"])
+
+            self.connection.commit()
+
+        except Exception as e:
+            self.connection.rollback()
+            logger.error(f"Checkout failed: {e}")
+            return {"success": False, "error": str(e)}
+
+        return {
+            "success": True,
+            "books_checked_out": successful,
+            "books_failed": failed,
+            "due_date": due_date.isoformat(),
+            "transaction_time_seconds": (
+                datetime.now() - start_time
+            ).total_seconds(),
+        }
+
+    # -----------------------------------------------------------------
+    # Check-in Processing (COMPLETED)
+    # -----------------------------------------------------------------
+    def process_checkin(self, book_id: int, staff_id: Optional[int] = None) -> Dict:
+        cursor = self.connection.cursor()
+
+        try:
+            cursor.execute(
+                """
+                SELECT t.*, p.patron_id, p.first_name, p.last_name
+                FROM transactions t
+                JOIN patrons p ON t.patron_id = p.patron_id
+                WHERE t.book_id = ?
+                  AND t.status = 'active'
+                  AND t.transaction_type = ?
+                """,
+                (book_id, TransactionType.CHECKOUT.value),
+            )
+            transaction = cursor.fetchone()
+
+            if not transaction:
+                return {"success": False, "error": "No active checkout found"}
+
+            due_date = datetime.strptime(transaction["due_date"], "%Y-%m-%d")
+            checkin_time = datetime.now()
+
+            overdue_days = max(0, (checkin_time.date() - due_date.date()).days)
+            overdue_fee = overdue_days * self.daily_fine_rate
+
+            cursor.execute(
+                """
+                UPDATE transactions
+                SET transaction_type = ?,
+                    checkin_date = ?,
+                    actual_return_date = ?,
+                    overdue_days = ?,
+                    overdue_fee = ?,
+                    status = 'returned'
+                WHERE transaction_id = ?
+                """,
+                (
+                    TransactionType.CHECKIN.value,
+                    checkin_time.isoformat(),
+                    checkin_time.isoformat(),
+                    overdue_days,
+                    overdue_fee,
+                    transaction["transaction_id"],
+                ),
+            )
+
+            cursor.execute(
+                """
+                UPDATE books
+                SET status = 'available',
+                    due_back_date = NULL
+                WHERE book_id = ?
+                """,
+                (book_id,),
+            )
+
+            cursor.execute(
+                """
+                UPDATE patrons
+                SET books_checked_out = books_checked_out - 1,
+                    total_fines = total_fines + ?
+                WHERE patron_id = ?
+                """,
+                (overdue_fee, transaction["patron_id"]),
+            )
+
+            self.connection.commit()
+
+            return {
+                "success": True,
+                "patron": f"{transaction['first_name']} {transaction['last_name']}",
+                "overdue_days": overdue_days,
+                "overdue_fee": overdue_fee,
+                "checkin_time": checkin_time.isoformat(),
+            }
+
+        except Exception as e:
+            self.connection.rollback()
+            logger.error(f"Check-in failed: {e}")
+            return {"success": False, "error": str(e)}
+
+    # -----------------------------------------------------------------
+    # Cleanup
+    # -----------------------------------------------------------------
+    def close(self):
+        self.connection.close()
+        logger.info("Database connection closed")
